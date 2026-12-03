@@ -19,6 +19,7 @@ check_only=false
 
 source "$(dirname "$0")/mavenRepoCredentials.sh"
 source "$(dirname "$0")/publicationLock.sh"
+source "$(dirname "$0")/releaseManifest.sh"
 scripts_dir=$(cd "$(dirname "$0")" && pwd)
 
 if [ ! -d "$source_dir" ] || [[ "${repo_urls[0]}" == "${repo_urls[1]}" ]]; then
@@ -216,6 +217,44 @@ print(" ".join(sorted(expected_versions - listed)))
 PY
 }
 
+# Registries can regenerate XML formatting/timestamps and omit optional fields.
+# Verify its identity and version pointers, then hash the actual served XML.
+verify_metadata() {
+  python3 - "$metadata" "$remote_metadata" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+expected, actual = (ET.parse(path).getroot() for path in sys.argv[1:])
+for path in ("groupId", "artifactId", "versioning/latest", "versioning/release"):
+    value = actual.findtext(path)
+    if path == "versioning/release" and value is None:
+        continue  # Optional in Maven metadata; GitHub Packages does not emit it.
+    if value != expected.findtext(path):
+        raise SystemExit("Error: repository metadata differs at " + path)
+PY
+  local algorithm status expected_checksum actual_checksum served=0
+  for algorithm in md5 sha1 sha256 sha512; do
+    status=$(auth_curl --silent --show-error --location --retry 3 \
+      --output "$work_dir/metadata-checksum" --write-out '%{http_code}' \
+      "$repo_url/$artifact_path/maven-metadata.xml.$algorithm") || status=000
+    if [[ "$status" == 404 ]]; then continue; fi
+    if [[ "$status" != 200 ]]; then
+      echo "Error: metadata checksum lookup failed with HTTP $status."
+      exit 1
+    fi
+    expected_checksum=$(openssl dgst -"$algorithm" -r "$remote_metadata" | cut -d' ' -f1)
+    actual_checksum=$(tr -d '[:space:]' < "$work_dir/metadata-checksum")
+    if [[ "$expected_checksum" != "$actual_checksum" ]]; then
+      echo "Error: metadata checksum/readback verification failed for $algorithm on $repo_url."
+      exit 1
+    fi
+    served=$((served + 1))
+  done
+  if [[ "$served" == 0 ]]; then
+    echo "Error: repository serves no checksums for its metadata."
+    exit 1
+  fi
+}
+
 upload_repository() {
   count=0
   while IFS= read -r file; do
@@ -263,14 +302,7 @@ upload_repository() {
       echo "Error: $artifact_path/maven-metadata.xml on $repo_url misses: $missing"
       exit 1
     fi
-    for file in "$metadata" "$metadata".md5 "$metadata".sha1 "$metadata".sha256 "$metadata".sha512; do
-      path="${file#"$repo_dir"/}"
-      if ! auth_curl --fail --silent --show-error --location --retry 3 --output "$remote_metadata" "$repo_url/$path" \
-          || ! cmp -s "$file" "$remote_metadata"; then
-        echo "Error: $path failed checksum/readback verification on $repo_url."
-        exit 1
-      fi
-    done
+    verify_metadata
   done < <(find "$repo_dir" -name '*.pom' -exec dirname {} \; | while IFS= read -r version_dir; do dirname "$version_dir"; done | sort -u)
   echo "Uploaded $count files to $repo_url."
 }
@@ -290,6 +322,7 @@ if [[ "$check_only" == true ]]; then
   echo "Checked both repositories: no staged file conflicts."
   exit 0
 fi
+pin_release_manifest
 for index in 0 1; do
   select_repository "$index"
   skipped="${skipped_by_repository[$index]}"

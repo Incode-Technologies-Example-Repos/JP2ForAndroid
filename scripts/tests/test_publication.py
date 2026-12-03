@@ -55,6 +55,8 @@ if query == ".sha":
     print(data["sha"])
 elif query == ".object.sha":
     print(data["object"]["sha"])
+elif query == ".message":
+    print(data["message"])
 else:
     print(json.dumps(data))
 '''
@@ -78,6 +80,8 @@ class State:
         self.mutex = threading.Lock()
         self.files = {}
         self.ref = None
+        self.tags = {}
+        self.manifest_refs = {}
         self.requests = []
         self.pause_path = None
         self.paused = threading.Event()
@@ -93,6 +97,7 @@ class State:
         self.defer_put_response = None
         self.committed = threading.Event()
         self.corrupt_get_path = None
+        self.regenerated_metadata = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -100,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, body=b""):
-        if isinstance(body, dict):
+        if isinstance(body, (dict, list)):
             body = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
@@ -122,9 +127,22 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command == "GET" and endpoint == "ref/heads/master":
                     return self.reply(200, {"object": {"sha": "a" * 40}})
                 if self.command == "POST" and endpoint == "tags":
-                    return self.reply(201, {"sha": hashlib.sha1(raw).hexdigest()})
+                    sha = hashlib.sha1(raw).hexdigest()
+                    state.tags[sha] = json.loads(raw)
+                    return self.reply(201, {"sha": sha})
+                if self.command == "GET" and endpoint.startswith("tags/"):
+                    return self.reply(200, state.tags[endpoint.removeprefix("tags/")])
+                if self.command == "GET" and endpoint.startswith("matching-refs/"):
+                    prefix = "refs/" + endpoint.removeprefix("matching-refs/")
+                    return self.reply(200, [{"ref": ref, "object": {"sha": sha}}
+                                            for ref, sha in state.manifest_refs.items() if ref.startswith(prefix)])
                 if self.command == "POST" and endpoint == "refs":
                     value = json.loads(raw)
+                    if value["ref"].startswith("refs/tags/jp2-release-manifest-"):
+                        if value["ref"] in state.manifest_refs:
+                            return self.reply(422)
+                        state.manifest_refs[value["ref"]] = value["sha"]
+                        return self.reply(201)
                     assert value["ref"] == "refs/" + REF
                     if state.deny_create:
                         return self.reply(403)
@@ -145,6 +163,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             with state.mutex:
                 body = state.files.get(path)
+                package_metadata = METADATA.replace("/maven/", "/packages/")
+                if state.regenerated_metadata and path.startswith(package_metadata + "."):
+                    algorithm = path.removeprefix(package_metadata + ".")
+                    body = (hashlib.new(algorithm, state.files[package_metadata]).hexdigest().encode()
+                            if algorithm in ("md5", "sha1") and package_metadata in state.files else None)
                 if body is not None and path == state.corrupt_get_path:
                     body = b"corrupt checksum"
                 if body is not None and path == METADATA and state.drop_old_version and state.metadata_written:
@@ -174,6 +197,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == state.fail_path:
                     return self.reply(403)
                 state.files[path] = raw
+                if state.regenerated_metadata and path == METADATA.replace("/maven/", "/packages/"):
+                    state.files[path] = state.regenerated_metadata
                 if path == METADATA:
                     state.metadata_written = True
                 if state.replace_owner_after_put:
@@ -321,6 +346,47 @@ class PublicationTest(unittest.TestCase):
         ], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.state.requests, [])
+
+    def test_recovery_rejects_changed_missing_file_even_when_uploaded_files_match(self):
+        stage = self.stage()
+        path = ARTIFACT + "/1.0/jp2-android-1.0.pom"
+        self.state.fail_path = path
+        self.finish(self.start(stage), success=False)
+        self.assertNotIn(path, self.state.files)
+        self.assertEqual(len(self.state.manifest_refs), 1)
+        self.state.fail_path = None
+        self.state.ref = None  # Operator confirms the rejected PUT finished.
+        other = self.stage(label="other")  # Same AAR, different not-yet-uploaded POM.
+        (other / path.removeprefix("/maven/")).write_bytes(b"<project>different build</project>")
+        before = list(self.puts())
+        output = self.finish(self.start(other), success=False)
+        self.assertIn("permanent release manifest", output)
+        self.assertEqual(self.puts(), before)
+        self.finish(self.start(stage))
+        self.assertEqual(self.state.files[path], b"<project/>")
+        self.assertEqual(self.state.files[path.replace("/maven/", "/packages/")], b"<project/>")
+
+    def test_retry_cannot_add_new_files_to_reserved_version(self):
+        stage = self.stage()
+        self.finish(self.start(stage))
+        (stage / "com/incode/sdk/jp2-android/1.0/extra.jar").write_bytes(b"another artifact")
+        before = list(self.puts())
+        output = self.finish(self.start(stage), success=False)
+        self.assertIn("permanent release manifest", output)
+        self.assertEqual(self.puts(), before)
+
+    def test_registry_generated_metadata_uses_served_xml_and_available_checksums(self):
+        self.state.regenerated_metadata = (
+            b"<metadata><groupId>com.incode.sdk</groupId><artifactId>jp2-android</artifactId>"
+            b"<versioning><latest>1.0</latest><versions><version>0.9</version><version>1.0</version>"
+            b"</versions><lastUpdated>20261203173107</lastUpdated></versioning></metadata>"
+        )
+        self.state.files[METADATA.replace("/maven/", "/packages/")] = metadata(["0.9"])
+        self.finish(self.start(self.stage()))
+        served = self.state.files[METADATA.replace("/maven/", "/packages/")]
+        self.assertEqual(versions(served), {"0.9", "1.0"})
+        self.assertIsNone(ET.fromstring(served).find("versioning/release"))
+        self.assertIsNone(self.state.ref)
 
     def test_second_repository_checksum_mismatch_fails_publication(self):
         self.state.corrupt_get_path = METADATA.replace("/maven/", "/packages/") + ".sha256"

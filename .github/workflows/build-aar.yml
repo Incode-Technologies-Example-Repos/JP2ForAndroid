@@ -6,6 +6,7 @@ on:
       - '**'
     tags-ignore:
       - jp2-publication-lock
+      - jp2-release-manifest-*
   pull_request:
   workflow_dispatch:
 

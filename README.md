@@ -80,7 +80,12 @@ bash scripts/uploadStagedRepo.sh build/staging-repo \
 
 The command copies the staged files once, then acquires the shared lock.
 It checks both repositories for conflicting version files before it uploads any file.
+It then records the complete file set and SHA-256 hashes in a permanent
+`jp2-release-manifest-*` GitHub tag. A retry must match this record, including files
+that were not uploaded before an interruption. Publish from a commit already pushed to GitHub.
 The lock covers both uploads, metadata updates, and checksum verification.
+Version files must match byte for byte. Registries may regenerate Maven metadata;
+the uploader checks its identity, version list and pointers, and checksums of the served XML.
 Single-repository commands are rejected. A failure stops the entire command.
 
 For a read-only preflight, add `--check-only` to the same command.
@@ -107,7 +112,9 @@ gh api repos/Incode-Technologies-Example-Repos/JP2ForAndroid/git/ref/tags/jp2-pu
 gh api --method DELETE repos/Incode-Technologies-Example-Repos/JP2ForAndroid/git/refs/tags/jp2-publication-lock
 ```
 
-The repository's build workflow ignores this temporary tag. Do not use it as a release tag.
+Never remove a `jp2-release-manifest-*` tag during recovery. It permanently binds a version
+to its original files; a changed file set requires a new version.
+The build workflow ignores publication-lock and release-manifest tags. They are not release tags.
 
 ### Test publication changes
 
