@@ -26,6 +26,7 @@ check_only=false
 
 source "$(dirname "$0")/mavenRepoCredentials.sh"
 source "$(dirname "$0")/publicationLock.sh"
+scripts_dir=$(cd "$(dirname "$0")" && pwd)
 
 user=$(read_credential "$user_key")
 password=$(read_credential "$password_key")
@@ -166,12 +167,12 @@ download_metadata() {
 
 # Writes <out> with the versions of <remote> plus the new versions. Without <remote>, it lists only the new versions.
 merge_metadata() {
-  python3 - "$@" <<'PY'
-import os, sys, time
+  python3 - "$scripts_dir" "$work_dir" "$@" <<'PY'
+import json, os, subprocess, sys, time
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
-remote, out, artifact_path, *new_versions = sys.argv[1:]
+scripts_dir, work_dir, remote, out, artifact_path, *new_versions = sys.argv[1:]
 parts = artifact_path.split("/")
 versions = []
 if os.path.exists(remote):
@@ -179,7 +180,20 @@ if os.path.exists(remote):
 for version in new_versions:
     if version not in versions:
         versions.append(version)
-newest = new_versions[-1]
+versions_input = os.path.join(work_dir, "versions-input.json")
+versions_output = os.path.join(work_dir, "versions-output.json")
+with open(versions_input, "w") as f:
+    json.dump(versions, f)
+subprocess.run([
+    "bash", os.path.join(scripts_dir, "..", "gradlew"),
+    "--project-dir", os.path.join(scripts_dir, "maven-metadata"),
+    "--quiet", "--console=plain", "orderVersions",
+    "-PversionsInput=" + versions_input, "-PversionsOutput=" + versions_output,
+], check=True)
+with open(versions_output) as f:
+    versions = json.load(f)
+newest = versions[-1]
+release = next((v for v in reversed(versions) if not v.upper().endswith("-SNAPSHOT")), None)
 lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<metadata>",
@@ -187,7 +201,7 @@ lines = [
     "  <artifactId>%s</artifactId>" % escape(parts[-1]),
     "  <versioning>",
     "    <latest>%s</latest>" % escape(newest),
-    "    <release>%s</release>" % escape(newest),
+] + (["    <release>%s</release>" % escape(release)] if release else []) + [
     "    <versions>",
 ] + ["      <version>%s</version>" % escape(v) for v in versions] + [
     "    </versions>",

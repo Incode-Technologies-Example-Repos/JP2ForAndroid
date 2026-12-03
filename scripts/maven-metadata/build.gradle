@@ -1,0 +1,21 @@
+// Use Maven's comparator instead of approximating numeric/qualifier ordering.
+buildscript {
+    repositories { mavenCentral() }
+    dependencies {
+        classpath('org.apache.maven:maven-artifact:3.9.11') { transitive = false }
+    }
+}
+
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.apache.maven.artifact.versioning.ComparableVersion
+
+tasks.register('orderVersions') {
+    doLast {
+        def versions = new JsonSlurper().parse(file(project.property('versionsInput')))
+        versions.sort { left, right ->
+            new ComparableVersion(left).compareTo(new ComparableVersion(right))
+        }
+        file(project.property('versionsOutput')).text = JsonOutput.toJson(versions)
+    }
+}

@@ -55,6 +55,10 @@ machine, checkout, version, and Maven destination. Creating the reference admits
 other publishers fail before uploading anything and can retry after the first finishes.
 The lock covers the version-file checks and uploads, metadata read/merge/write, checksums,
 and verification. It never expires or gets taken over automatically.
+Metadata ordering uses Maven's `ComparableVersion` through the existing Gradle wrapper and Java 17.
+The isolated helper resolves `org.apache.maven:maven-artifact:3.9.11` from Maven Central on first use;
+it adds no dependency to the decoder AAR. Retrying an older staging directory preserves the newest
+`latest` and non-snapshot `release` pointers across the complete merged version list.
 
 All JP2 publishers, including future CI publishers, must use this uploader. Older copies of
 the script and direct Gradle/curl publication do not participate in the lock and are unsupported.
@@ -106,8 +110,9 @@ The repository's build workflow ignores this temporary tag. Do not use it as a r
 python3 -m unittest discover -s scripts/tests -v
 ```
 
+Use Java 17, as for the AAR build. The Gradle wrapper resolves the Maven comparator if not cached.
 These tests use local mock Maven and GitHub services. They cover concurrent publishers, metadata
-preservation, immutable retries, staging paths with spaces, failed uploads, and lock recovery.
+preservation, Maven version ordering, older-version retries, staging paths with spaces, failed uploads, and lock recovery.
 They do not publish to a real repository.
 
 ## Native tests

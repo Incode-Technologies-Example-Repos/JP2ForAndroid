@@ -221,7 +221,7 @@ class PublicationTest(unittest.TestCase):
         return process
 
     def finish(self, process, success=True):
-        output, _ = process.communicate(timeout=30)
+        output, _ = process.communicate(timeout=120)
         if success:
             self.assertEqual(process.returncode, 0, output)
         else:
@@ -263,7 +263,7 @@ class PublicationTest(unittest.TestCase):
         path = ARTIFACT + "/1.0/jp2-android-1.0.aar"
         self.state.pause_path = path
         first = self.start(self.stage())
-        self.assertTrue(self.state.paused.wait(10))
+        self.assertTrue(self.state.paused.wait(90))
         owner = self.state.ref
         self.finish(self.start(self.stage(content=b"different bytes", label="second")), success=False)
         self.assertEqual(self.state.ref, owner)
@@ -277,7 +277,7 @@ class PublicationTest(unittest.TestCase):
         self.state.files[METADATA] = metadata(["0.9"])
         self.state.pause_path = METADATA
         first = self.start(self.stage())
-        self.assertTrue(self.state.paused.wait(10))
+        self.assertTrue(self.state.paused.wait(90))
         second_stage = self.stage(version="2.0", label="second")
         before = list(self.puts())
         self.finish(self.start(second_stage), success=False)
@@ -296,6 +296,35 @@ class PublicationTest(unittest.TestCase):
         self.state.fail_path = None
         self.finish(self.start(stage))
         self.assertEqual(versions(self.state.files[METADATA]), {"1.0"})
+
+    def test_older_retry_keeps_latest_and_release_at_newer_version(self):
+        old_stage = self.stage()
+        self.finish(self.start(old_stage))
+        self.finish(self.start(self.stage(version="2.0", label="newer")))
+        self.finish(self.start(old_stage))
+        root = ET.fromstring(self.state.files[METADATA])
+        self.assertEqual(root.findtext("versioning/latest"), "2.0")
+        self.assertEqual(root.findtext("versioning/release"), "2.0")
+        self.assertEqual(versions(self.state.files[METADATA]), {"1.0", "2.0"})
+
+    def test_numeric_and_qualifier_ordering_uses_all_versions(self):
+        old_versions = ["1.9", "1.10", "1.10-alpha1", "1.10-rc1",
+                        "1.10-incode.2", "1.10-incode.10"]
+        self.state.files[METADATA] = metadata(old_versions)
+        self.finish(self.start(self.stage(version="1.10-incode.3")))
+        root = ET.fromstring(self.state.files[METADATA])
+        self.assertEqual(root.findtext("versioning/latest"), "1.10-incode.10")
+        self.assertEqual(root.findtext("versioning/release"), "1.10-incode.10")
+        ordered = [v.text for v in root.findall("versioning/versions/version")]
+        self.assertEqual(ordered, ["1.9", "1.10-alpha1", "1.10-rc1", "1.10",
+                                   "1.10-incode.2", "1.10-incode.3", "1.10-incode.10"])
+
+    def test_snapshot_can_be_latest_but_not_release(self):
+        self.state.files[METADATA] = metadata(["1.0", "2.0-SNAPSHOT"])
+        self.finish(self.start(self.stage()))
+        root = ET.fromstring(self.state.files[METADATA])
+        self.assertEqual(root.findtext("versioning/latest"), "2.0-SNAPSHOT")
+        self.assertEqual(root.findtext("versioning/release"), "1.0")
 
     def test_changed_owner_stops_writes_and_is_not_deleted(self):
         self.state.replace_owner_after_put = True
