@@ -7,8 +7,8 @@ set -eo pipefail
 # Usage: scripts/uploadStagedRepo.sh <staged repo dir> <remote repo url> <user key> <password key> [--immutable | --check-only]
 # The user and the password come from the environment variable with that key name.
 # If the variable is empty, they come from the same key in ~/.gradle/gradle.properties.
-# --immutable is for an RC or a release: a file that already exists on the remote repo must keep its bytes.
-# --check-only runs the --immutable check and uploads nothing, so a job can check every repo before the first upload.
+# Every upload is immutable and holds the shared publication lock through metadata verification.
+# --immutable is retained for existing callers. --check-only uploads nothing and does not reserve a version.
 
 if [ $# -lt 4 ] || [ $# -gt 5 ] || { [ $# -eq 5 ] && [ "$5" != "--immutable" ] && [ "$5" != "--check-only" ]; }; then
   echo "Usage: $0 <staged repo dir> <remote repo url> <user key> <password key> [--immutable | --check-only]"
@@ -19,12 +19,13 @@ repo_dir="${1%/}"
 repo_url="${2%/}"
 user_key="$3"
 password_key="$4"
-immutable=false
+immutable=true
 check_only=false
 [ "${5:-}" == "--immutable" ] && immutable=true
 [ "${5:-}" == "--check-only" ] && immutable=true && check_only=true
 
 source "$(dirname "$0")/mavenRepoCredentials.sh"
+source "$(dirname "$0")/publicationLock.sh"
 
 user=$(read_credential "$user_key")
 password=$(read_credential "$password_key")
@@ -38,6 +39,18 @@ if [ ! -d "$repo_dir" ]; then
   exit 1
 fi
 
+work_dir=$(mktemp -d)
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if ! release_publication_lock; then status=1; fi
+  rm -rf "$work_dir"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Writes the .md5, .sha1, .sha256, and .sha512 files of one file, in the format that Gradle uses.
 write_checksums() {
   local file="$1"
@@ -50,6 +63,7 @@ write_checksums() {
 upload() {
   local file="$1"
   local path="${file#"$repo_dir"/}"
+  assert_publication_lock
   if ! auth_curl --fail --silent --show-error --retry 3 --upload-file "$file" "$repo_url/$path" > /dev/null; then
     echo "Error: the upload of $path to $repo_url failed after $count files."
     exit 1
@@ -59,6 +73,16 @@ upload() {
 
 # The staged maven-metadata.xml files list only the new versions, so the script merges them below.
 staged_files=$(find "$repo_dir" -type f ! -name 'maven-metadata.xml*' | sort)
+if [ -z "$staged_files" ]; then
+  echo "Error: the staged repo has no version files."
+  exit 1
+fi
+
+# Acquire before reading the remote versions, and keep the lock until all version
+# files, merged metadata, checksums, and readback checks are complete.
+if [[ "$check_only" != true ]]; then
+  acquire_publication_lock
+fi
 
 # An RC or a release version never changes after its first upload.
 # Before any upload, the script compares each staged file with the file on the remote repo.
@@ -66,7 +90,7 @@ staged_files=$(find "$repo_dir" -type f ! -name 'maven-metadata.xml*' | sort)
 # A file with other bytes stops the job before any upload.
 skipped=""
 if [[ "$immutable" == "true" ]]; then
-  remote_copy=$(mktemp)
+  remote_copy="$work_dir/version-file"
   differ=false
   while IFS= read -r file; do
     path="${file#"$repo_dir"/}"
@@ -105,16 +129,15 @@ while IFS= read -r file; do
 done <<< "$staged_files"
 [ -n "$skipped" ] && echo "Skipped $(printf '%s' "$skipped" | grep -c .) files that $repo_url already has with the same content."
 
-# The check before the upload cannot stop a second job that uploads the same RC or release at the same moment.
-# So after the upload, the script downloads each file again. If another job replaced a file, the job fails.
+# Readback checks transfer integrity; the shared lock provides serialization.
 if [[ "$immutable" == "true" ]]; then
-  remote_copy=$(mktemp)
+  remote_copy="$work_dir/version-file"
   while IFS= read -r file; do
     path="${file#"$repo_dir"/}"
     if ! auth_curl --fail --silent --show-error --location --retry 3 --output "$remote_copy" "$repo_url/$path" \
         || ! cmp -s "$file" "$remote_copy"; then
       rm -f "$remote_copy"
-      echo "Error: $path on $repo_url is not the staged file after the upload. Another job can have uploaded the same version."
+      echo "Error: $path on $repo_url is not the staged file after the upload."
       exit 1
     fi
   done <<< "$staged_files"
@@ -177,25 +200,24 @@ with open(out, "w") as f:
 PY
 }
 
-# Prints each new version that <remote> does not list.
+# Prints each expected version that <remote> does not list, including older releases.
 missing_versions() {
   python3 - "$@" <<'PY'
 import os, sys
 import xml.etree.ElementTree as ET
 
-remote, *new_versions = sys.argv[1:]
+expected, remote = sys.argv[1:]
+expected_versions = {v.text for v in ET.parse(expected).getroot().findall("versioning/versions/version")}
 listed = set()
 if os.path.exists(remote):
     listed = {v.text for v in ET.parse(remote).getroot().findall("versioning/versions/version")}
-print(" ".join(v for v in new_versions if v not in listed))
+print(" ".join(sorted(expected_versions - listed)))
 PY
 }
 
-# Two publish jobs at the same time can overwrite each other's merged file, as with Gradle.
-# So after the upload, the script reads the remote file again. If a new version is missing, it merges again.
-# The downloaded file stays outside the staged repo, so a rerun after a failed upload never uploads it.
-remote_metadata=$(mktemp)
-trap 'rm -f "$remote_metadata"' EXIT
+# Metadata read/merge/write and its checksum uploads all run under the same lock.
+# The downloaded file stays outside the staged repo.
+remote_metadata="$work_dir/maven-metadata.xml"
 while IFS= read -r artifact_dir; do
   artifact_path="${artifact_dir#"$repo_dir"/}"
   metadata="$artifact_dir/maven-metadata.xml"
@@ -204,26 +226,19 @@ while IFS= read -r artifact_dir; do
     versions+=("$(basename "$version_dir")")
   done < <(find "$artifact_dir" -mindepth 1 -maxdepth 1 -type d | sort)
 
-  attempt=1
-  while :; do
-    download_metadata "$artifact_path" "$remote_metadata"
-    merge_metadata "$remote_metadata" "$metadata" "$artifact_path" "${versions[@]}"
-    write_checksums "$metadata"
-    for file in "$metadata" "$metadata".md5 "$metadata".sha1 "$metadata".sha256 "$metadata".sha512; do
-      upload "$file"
-    done
-
-    download_metadata "$artifact_path" "$remote_metadata"
-    missing=$(missing_versions "$remote_metadata" "${versions[@]}")
-    rm -f "$remote_metadata"
-    [ -z "$missing" ] && break
-    if [ "$attempt" -ge 3 ]; then
-      echo "Error: $artifact_path/maven-metadata.xml on $repo_url still misses: $missing"
-      exit 1
-    fi
-    echo "Another job changed $artifact_path/maven-metadata.xml. The script merges it again."
-    attempt=$((attempt + 1))
+  download_metadata "$artifact_path" "$remote_metadata"
+  merge_metadata "$remote_metadata" "$metadata" "$artifact_path" "${versions[@]}"
+  write_checksums "$metadata"
+  for file in "$metadata" "$metadata".md5 "$metadata".sha1 "$metadata".sha256 "$metadata".sha512; do
+    upload "$file"
   done
+
+  download_metadata "$artifact_path" "$remote_metadata"
+  missing=$(missing_versions "$metadata" "$remote_metadata")
+  if [ -n "$missing" ]; then
+    echo "Error: $artifact_path/maven-metadata.xml on $repo_url misses: $missing"
+    exit 1
+  fi
 done < <(find "$repo_dir" -name '*.pom' -exec dirname {} \; | while IFS= read -r version_dir; do dirname "$version_dir"; done | sort -u)
 
 echo "Uploaded $count files to $repo_url."

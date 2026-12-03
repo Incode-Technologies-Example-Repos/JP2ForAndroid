@@ -48,9 +48,22 @@ Store these credentials in `~/.gradle/gradle.properties` or environment variable
 The GitHub token needs `write:packages` scope and write access to `Incode-Technologies-Example-Repos/android-omni-packages`.
 Keep credential values outside this repository.
 
+Install GitHub CLI (`gh`) and authenticate it with **Contents: write** access to
+`Incode-Technologies-Example-Repos/JP2ForAndroid`. Maven credentials alone do not grant this access.
+The uploader uses one shared GitHub reference, `refs/tags/jp2-publication-lock`, for every
+machine, checkout, version, and Maven destination. Creating the reference admits one publisher;
+other publishers fail before uploading anything and can retry after the first finishes.
+The lock covers the version-file checks and uploads, metadata read/merge/write, checksums,
+and verification. It never expires or gets taken over automatically.
+
+All JP2 publishers, including future CI publishers, must use this uploader. Older copies of
+the script and direct Gradle/curl publication do not participate in the lock and are unsupported.
+The existing GitHub Actions build workflow still only builds and stages files.
+
 Create the staging repository with the command above.
 For a new version, first run `./gradlew clean` to remove earlier staged versions.
-Before an upload, run both conflict checks:
+Before an upload, run both conflict checks. These checks are read-only and do not reserve a version;
+the uploader repeats the checks after acquiring the shared lock:
 
 Set `JP2_NEXUS_URL` to the internal Maven releases repository URL before running these commands.
 
@@ -66,10 +79,36 @@ bash scripts/uploadStagedRepo.sh build/staging-repo "$JP2_NEXUS_URL" nexus_usern
 bash scripts/uploadStagedRepo.sh build/staging-repo https://maven.pkg.github.com/incode-technologies-example-repos/android-omni-packages github_username github_pat --immutable
 ```
 
-The uploader rejects existing version files with different bytes and downloads each uploaded file to verify its contents.
+Every upload rejects existing version files with different bytes, including when no option is supplied.
+`--immutable` remains supported for existing commands. Downloads after upload verify transfer integrity;
+the shared lock, rather than those downloads, prevents concurrent publishers from overwriting each other.
 If an upload stops partway, rerun it with the same staging directory.
 The scripts use the staged-file publication process from the Incode Android SDK.
 Local publication does not require Bitrise.
+
+### Recover an interrupted publication
+
+Normal completion, errors, and handled signals release only the current publisher's lock.
+A forced termination or GitHub outage can leave the lock in place. Do not remove a live lock.
+First stop **all** JP2 publishers and confirm no upload is still in flight. Then inspect and remove
+only this publication lock, and retry with the original staged files:
+
+```sh
+gh api repos/Incode-Technologies-Example-Repos/JP2ForAndroid/git/ref/tags/jp2-publication-lock --jq '.object.sha'
+gh api --method DELETE repos/Incode-Technologies-Example-Repos/JP2ForAndroid/git/refs/tags/jp2-publication-lock
+```
+
+The repository's build workflow ignores this temporary tag. Do not use it as a release tag.
+
+### Test publication changes
+
+```sh
+python3 -m unittest discover -s scripts/tests -v
+```
+
+These tests use local mock Maven and GitHub services. They cover concurrent publishers, metadata
+preservation, immutable retries, staging paths with spaces, failed uploads, and lock recovery.
+They do not publish to a real repository.
 
 ## Native tests
 

@@ -1,0 +1,347 @@
+"""Exercise the real uploader against local Maven and GitHub-ref test servers."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import xml.etree.ElementTree as ET
+
+
+ROOT = Path(__file__).resolve().parents[2]
+REPO = "repos/Incode-Technologies-Example-Repos/JP2ForAndroid/git/"
+REF = "tags/jp2-publication-lock"
+ARTIFACT = "/maven/com/incode/sdk/jp2-android"
+METADATA = ARTIFACT + "/maven-metadata.xml"
+
+# No real GitHub requests: the stub accepts the production helper's CLI arguments
+# and forwards them to the local server, including its atomic create-ref endpoint.
+GH_STUB = '''#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+args = iter(sys.argv[1:])
+assert next(args) == "api"
+method, endpoint, fields, query = "GET", None, {}, None
+for arg in args:
+    if arg == "--hostname":
+        assert next(args) == "github.com"
+    elif arg == "-H":
+        next(args)
+    elif arg == "--method":
+        method = next(args)
+    elif arg == "-f":
+        key, value = next(args).split("=", 1)
+        fields[key] = value
+    elif arg == "--jq":
+        query = next(args)
+    else:
+        assert endpoint is None, arg
+        endpoint = arg
+payload = json.dumps(fields).encode() if fields else None
+request = urllib.request.Request(os.environ["JP2_TEST_SERVER"] + "/github/" + endpoint,
+                                 data=payload, method=method)
+try:
+    with urllib.request.urlopen(request, timeout=10) as response:
+        data = json.loads(response.read() or b"{}")
+except (urllib.error.HTTPError, urllib.error.URLError) as error:
+    print(str(error), file=sys.stderr)
+    sys.exit(1)
+if query == ".sha":
+    print(data["sha"])
+elif query == ".object.sha":
+    print(data["object"]["sha"])
+else:
+    print(json.dumps(data))
+'''
+
+
+def metadata(versions):
+    root = ET.Element("metadata")
+    versioning = ET.SubElement(root, "versioning")
+    entries = ET.SubElement(versioning, "versions")
+    for version in versions:
+        ET.SubElement(entries, "version").text = version
+    return ET.tostring(root)
+
+
+def versions(data):
+    return {v.text for v in ET.fromstring(data).findall("versioning/versions/version")}
+
+
+class State:
+    def __init__(self):
+        self.mutex = threading.Lock()
+        self.files = {}
+        self.ref = None
+        self.requests = []
+        self.pause_path = None
+        self.paused = threading.Event()
+        self.resume = threading.Event()
+        self.fail_path = None
+        self.replace_owner_after_put = False
+        self.lose_create_response = False
+        self.deny_create = False
+        self.drop_old_version = False
+        self.metadata_written = False
+        self.deny_delete = False
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def reply(self, status, body=b""):
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def handle_request(self):
+        state = self.server.state
+        path = self.path
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        with state.mutex:
+            state.requests.append((self.command, path))
+        if path.startswith("/github/" + REPO):
+            endpoint = path.removeprefix("/github/" + REPO)
+            with state.mutex:
+                if self.command == "GET" and endpoint == "ref/heads/master":
+                    return self.reply(200, {"object": {"sha": "a" * 40}})
+                if self.command == "POST" and endpoint == "tags":
+                    return self.reply(201, {"sha": hashlib.sha1(raw).hexdigest()})
+                if self.command == "POST" and endpoint == "refs":
+                    value = json.loads(raw)
+                    assert value["ref"] == "refs/" + REF
+                    if state.deny_create:
+                        return self.reply(403)
+                    if state.ref is not None:
+                        return self.reply(422)
+                    state.ref = value["sha"]
+                    return self.reply(500 if state.lose_create_response else 201)
+                if self.command == "GET" and endpoint == "ref/" + REF:
+                    return self.reply(200, {"object": {"sha": state.ref}}) if state.ref else self.reply(404)
+                if self.command == "DELETE" and endpoint == "refs/" + REF:
+                    if state.deny_delete:
+                        return self.reply(403)
+                    state.ref = None
+                    return self.reply(204)
+            return self.reply(404)
+        if not path.startswith("/maven/"):
+            return self.reply(404)
+        if self.command == "GET":
+            with state.mutex:
+                body = state.files.get(path)
+                if body is not None and path == METADATA and state.drop_old_version and state.metadata_written:
+                    body = metadata(versions(body) - {"0.9"})
+            return self.reply(200, body) if body is not None else self.reply(404)
+        if self.command == "PUT":
+            if path == state.pause_path:
+                state.paused.set()
+                if not state.resume.wait(15):
+                    return self.reply(403)
+            with state.mutex:
+                if path == state.fail_path:
+                    return self.reply(403)
+                state.files[path] = raw
+                if path == METADATA:
+                    state.metadata_written = True
+                if state.replace_owner_after_put:
+                    state.ref = "f" * 40
+                    state.replace_owner_after_put = False
+            return self.reply(201)
+        return self.reply(405)
+
+    do_GET = handle_request
+    do_POST = handle_request
+    do_PUT = handle_request
+    do_DELETE = handle_request
+
+
+class PublicationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="jp2 publication tests ")
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        binary = self.directory / "bin"
+        binary.mkdir()
+        gh = binary / "gh"
+        gh.write_text(GH_STUB)
+        gh.chmod(0o755)
+        self.state = State()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.state = self.state
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.base = "http://127.0.0.1:" + str(self.server.server_port)
+        self.env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
+                        JP2_TEST_SERVER=self.base, JP2_TEST_USER="test-user", JP2_TEST_PASSWORD="test-password")
+        self.processes = []
+        self.addCleanup(self.stop_processes)
+
+    def stop_server(self):
+        self.state.resume.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def stop_processes(self):
+        self.state.resume.set()
+        for process in self.processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=10)
+
+    def stage(self, version="1.0", content=b"first decoder", label="first"):
+        repo = self.directory / (label + " staging repo")
+        target = repo / "com/incode/sdk/jp2-android" / version
+        target.mkdir(parents=True)
+        (target / ("jp2-android-" + version + ".aar")).write_bytes(content)
+        (target / ("jp2-android-" + version + ".pom")).write_bytes(b"<project/>")
+        return repo
+
+    def start(self, stage, flag="--immutable"):
+        command = ["bash", str(ROOT / "scripts/uploadStagedRepo.sh"), str(stage),
+                   self.base + "/maven", "JP2_TEST_USER", "JP2_TEST_PASSWORD"]
+        if flag:
+            command.append(flag)
+        process = subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        self.processes.append(process)
+        return process
+
+    def finish(self, process, success=True):
+        output, _ = process.communicate(timeout=30)
+        if success:
+            self.assertEqual(process.returncode, 0, output)
+        else:
+            self.assertNotEqual(process.returncode, 0, output)
+        return output
+
+    def puts(self):
+        return [path for method, path in self.state.requests if method == "PUT"]
+
+    def test_publish_and_retry_preserve_bytes_metadata_and_spaces(self):
+        self.state.files[METADATA] = metadata(["0.9"])
+        stage = self.stage()
+        self.finish(self.start(stage))
+        self.assertEqual(versions(self.state.files[METADATA]), {"0.9", "1.0"})
+        self.assertIsNone(self.state.ref)
+        for algorithm in ("md5", "sha1", "sha256", "sha512"):
+            expected = hashlib.new(algorithm, self.state.files[METADATA]).hexdigest().encode()
+            self.assertEqual(self.state.files[METADATA + "." + algorithm], expected)
+        version_puts = [p for p in self.puts() if "/1.0/" in p]
+        self.finish(self.start(stage))
+        self.assertEqual([p for p in self.puts() if "/1.0/" in p], version_puts)
+
+    def test_existing_different_version_bytes_are_rejected_by_default(self):
+        path = ARTIFACT + "/1.0/jp2-android-1.0.aar"
+        self.state.files[path] = b"already published"
+        self.finish(self.start(self.stage(), flag=None), success=False)
+        self.assertEqual(self.state.files[path], b"already published")
+        self.assertEqual(self.puts(), [])
+        self.assertIsNone(self.state.ref)
+
+    def test_check_only_needs_no_lock_and_writes_nothing(self):
+        self.state.ref = "e" * 40
+        self.finish(self.start(self.stage(), flag="--check-only"))
+        self.assertEqual(self.puts(), [])
+        self.assertFalse(any(path.startswith("/github/") for _method, path in self.state.requests))
+        self.assertEqual(self.state.ref, "e" * 40)
+
+    def test_concurrent_same_version_cannot_overwrite_first_publisher(self):
+        path = ARTIFACT + "/1.0/jp2-android-1.0.aar"
+        self.state.pause_path = path
+        first = self.start(self.stage())
+        self.assertTrue(self.state.paused.wait(10))
+        owner = self.state.ref
+        self.finish(self.start(self.stage(content=b"different bytes", label="second")), success=False)
+        self.assertEqual(self.state.ref, owner)
+        self.assertEqual(self.puts(), [path])
+        self.state.resume.set()
+        self.finish(first)
+        self.assertEqual(self.state.files[path], b"first decoder")
+        self.assertIsNone(self.state.ref)
+
+    def test_metadata_lock_blocks_other_version_until_complete_then_retry_merges_all(self):
+        self.state.files[METADATA] = metadata(["0.9"])
+        self.state.pause_path = METADATA
+        first = self.start(self.stage())
+        self.assertTrue(self.state.paused.wait(10))
+        second_stage = self.stage(version="2.0", label="second")
+        before = list(self.puts())
+        self.finish(self.start(second_stage), success=False)
+        self.assertEqual(self.puts(), before)
+        self.state.resume.set()
+        self.finish(first)
+        self.finish(self.start(second_stage))
+        self.assertEqual(versions(self.state.files[METADATA]), {"0.9", "1.0", "2.0"})
+        self.assertIsNone(self.state.ref)
+
+    def test_failed_upload_releases_lock_and_can_resume(self):
+        stage = self.stage()
+        self.state.fail_path = ARTIFACT + "/1.0/jp2-android-1.0.pom"
+        self.finish(self.start(stage), success=False)
+        self.assertIsNone(self.state.ref)
+        self.state.fail_path = None
+        self.finish(self.start(stage))
+        self.assertEqual(versions(self.state.files[METADATA]), {"1.0"})
+
+    def test_changed_owner_stops_writes_and_is_not_deleted(self):
+        self.state.replace_owner_after_put = True
+        self.finish(self.start(self.stage()), success=False)
+        self.assertEqual(len(self.puts()), 1)
+        self.assertEqual(self.state.ref, "f" * 40)
+
+    def test_lost_create_response_cleans_up_only_our_lock(self):
+        self.state.lose_create_response = True
+        self.finish(self.start(self.stage()), success=False)
+        self.assertEqual(self.puts(), [])
+        self.assertIsNone(self.state.ref)
+
+    def test_lock_permission_failure_uploads_nothing(self):
+        self.state.deny_create = True
+        self.finish(self.start(self.stage()), success=False)
+        self.assertEqual(self.puts(), [])
+        self.assertIsNone(self.state.ref)
+
+    def test_metadata_readback_checks_older_versions_too(self):
+        self.state.files[METADATA] = metadata(["0.9"])
+        self.state.drop_old_version = True
+        output = self.finish(self.start(self.stage()), success=False)
+        self.assertIn("misses: 0.9", output)
+        self.assertIsNone(self.state.ref)
+
+    def test_release_failure_is_reported_and_leaves_lock_in_place(self):
+        self.state.deny_delete = True
+        output = self.finish(self.start(self.stage()), success=False)
+        self.assertIn("could not release the publication lock", output)
+        self.assertIsNotNone(self.state.ref)
+        self.assertEqual(versions(self.state.files[METADATA]), {"1.0"})
+
+    def test_killed_publisher_leaves_lock_for_explicit_recovery(self):
+        path = ARTIFACT + "/1.0/jp2-android-1.0.aar"
+        self.state.pause_path = path
+        first = self.start(self.stage())
+        self.assertTrue(self.state.paused.wait(10))
+        owner = self.state.ref
+        os.killpg(first.pid, signal.SIGKILL)
+        self.finish(first, success=False)
+        self.state.resume.set()
+        self.finish(self.start(self.stage(label="second")), success=False)
+        self.assertEqual(self.state.ref, owner)
+        self.assertEqual(self.puts(), [path])
+
+
+if __name__ == "__main__":
+    unittest.main()
