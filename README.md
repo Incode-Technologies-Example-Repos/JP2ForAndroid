@@ -17,6 +17,9 @@ The library supports Android API 16 and later. The test app uses API 23 and late
 ```
 
 The release AAR is `library/build/outputs/aar/jp2-android-release.aar`.
+It contains both full BSD notices under `assets/incode-jp2/`.
+The sources JAR contains them under `META-INF/licenses/incode-jp2/`.
+The build copies the original license files without modifying their contents.
 The second command creates a local Maven repository under `build/staging-repo`. It does not upload artifacts.
 
 ## Build with GitHub Actions
@@ -66,27 +69,26 @@ The existing GitHub Actions build workflow still only builds and stages files.
 
 Create the staging repository with the command above.
 For a new version, first run `./gradlew clean` to remove earlier staged versions.
-Before an upload, run both conflict checks. These checks are read-only and do not reserve a version;
-the uploader repeats the checks after acquiring the shared lock:
-
-Set `JP2_NEXUS_URL` to the internal Maven releases repository URL before running these commands.
+Set `JP2_NEXUS_URL` to the internal Maven releases repository URL.
+Run one command with both destinations:
 
 ```sh
-bash scripts/uploadStagedRepo.sh build/staging-repo "$JP2_NEXUS_URL" nexus_username nexus_password --check-only
-bash scripts/uploadStagedRepo.sh build/staging-repo https://maven.pkg.github.com/incode-technologies-example-repos/android-omni-packages github_username github_pat --check-only
+bash scripts/uploadStagedRepo.sh build/staging-repo \
+  "$JP2_NEXUS_URL" nexus_username nexus_password \
+  https://maven.pkg.github.com/incode-technologies-example-repos/android-omni-packages github_username github_pat
 ```
 
-After both checks pass, upload the same staged files to both repositories:
+The command copies the staged files once, then acquires the shared lock.
+It checks both repositories for conflicting version files before it uploads any file.
+The lock covers both uploads, metadata updates, and checksum verification.
+Single-repository commands are rejected. A failure stops the entire command.
 
-```sh
-bash scripts/uploadStagedRepo.sh build/staging-repo "$JP2_NEXUS_URL" nexus_username nexus_password --immutable
-bash scripts/uploadStagedRepo.sh build/staging-repo https://maven.pkg.github.com/incode-technologies-example-repos/android-omni-packages github_username github_pat --immutable
-```
-
-Every upload rejects existing version files with different bytes, including when no option is supplied.
-`--immutable` remains supported for existing commands. Downloads after upload verify transfer integrity;
-the shared lock, rather than those downloads, prevents concurrent publishers from overwriting each other.
-If an upload stops partway, retain the same staging directory and follow the lock recovery steps below before retrying.
+For a read-only preflight, add `--check-only` to the same command.
+This preflight does not reserve a version. Publication repeats both checks while it holds the lock.
+All uploads are immutable. `--immutable` remains an optional compatibility flag.
+If publication stops partway, keep the original staged files and follow the recovery procedure below.
+After recovery, rerun the same two-destination command. Existing identical files are skipped.
+An interrupted release can be incomplete, but another build cannot fill its missing files with different bytes.
 The scripts use the staged-file publication process from the Incode Android SDK.
 Local publication does not require Bitrise.
 
@@ -152,7 +154,7 @@ API 23 runtime tests and protected SDK release tests remain pending.
 ## Set up
 Add dependency to your `build.gradle`:
 ```groovy
-implementation 'com.incode.sdk:jp2-android:1.1.0-incode.1'
+implementation 'com.incode.sdk:jp2-android:1.1.0-incode.2'
 ```
 
 ## Basic Usage

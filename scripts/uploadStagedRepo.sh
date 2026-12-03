@@ -1,44 +1,45 @@
 #!/bin/bash
 set -eo pipefail
 
-# Uploads every file of a staged Maven repo to a remote Maven repo with HTTP PUT.
-# It does not build anything, so the remote repo gets the exact staged files.
-#
-# Usage: scripts/uploadStagedRepo.sh <staged repo dir> <remote repo url> <user key> <password key> [--immutable | --check-only]
-# The user and the password come from the environment variable with that key name.
-# If the variable is empty, they come from the same key in ~/.gradle/gradle.properties.
-# Every upload is immutable and holds the shared publication lock through metadata verification.
-# --immutable is retained for existing callers. --check-only uploads nothing and does not reserve a version.
-
-if [ $# -lt 4 ] || [ $# -gt 5 ] || { [ $# -eq 5 ] && [ "$5" != "--immutable" ] && [ "$5" != "--check-only" ]; }; then
-  echo "Usage: $0 <staged repo dir> <remote repo url> <user key> <password key> [--immutable | --check-only]"
+# Publishes one immutable staging snapshot to both Maven destinations under one
+# shared lock. A conflict at either destination prevents every upload.
+# Usage: uploadStagedRepo.sh <staging> <url1> <user-key1> <password-key1> <url2> <user-key2> <password-key2> [--immutable | --check-only]
+if [ $# -lt 7 ] || [ $# -gt 8 ] || { [ $# -eq 8 ] && [ "$8" != "--immutable" ] && [ "$8" != "--check-only" ]; }; then
+  echo "Usage: $0 <staging> <url1> <user-key1> <password-key1> <url2> <user-key2> <password-key2> [--immutable | --check-only]"
+  echo "Both destinations are required in the same command. Single-repository uploads are not supported."
   exit 1
 fi
 
-repo_dir="${1%/}"
-repo_url="${2%/}"
-user_key="$3"
-password_key="$4"
-immutable=true
+source_dir="${1%/}"
+repo_urls=("${2%/}" "${5%/}")
+user_keys=("$3" "$6")
+password_keys=("$4" "$7")
 check_only=false
-[ "${5:-}" == "--immutable" ] && immutable=true
-[ "${5:-}" == "--check-only" ] && immutable=true && check_only=true
+[ "${8:-}" == "--check-only" ] && check_only=true
 
 source "$(dirname "$0")/mavenRepoCredentials.sh"
 source "$(dirname "$0")/publicationLock.sh"
 scripts_dir=$(cd "$(dirname "$0")" && pwd)
 
-user=$(read_credential "$user_key")
-password=$(read_credential "$password_key")
-if [ -z "$user" ] || [ -z "$password" ]; then
-  echo "Error: there are no credentials for $repo_url. Set $user_key and $password_key."
+if [ ! -d "$source_dir" ] || [[ "${repo_urls[0]}" == "${repo_urls[1]}" ]]; then
+  echo "Error: supply an existing staging directory and two different destinations."
   exit 1
 fi
-
-if [ ! -d "$repo_dir" ]; then
-  echo "Error: the staged repo $repo_dir does not exist."
-  exit 1
-fi
+users=()
+passwords=()
+for index in 0 1; do
+  users[$index]=$(read_credential "${user_keys[$index]}")
+  passwords[$index]=$(read_credential "${password_keys[$index]}")
+  if [[ -z "${users[$index]}" || -z "${passwords[$index]}" ]]; then
+    echo "Error: set ${user_keys[$index]} and ${password_keys[$index]} before publishing."
+    exit 1
+  fi
+done
+select_repository() {
+  repo_url="${repo_urls[$1]}"
+  user="${users[$1]}"
+  password="${passwords[$1]}"
+}
 
 work_dir=$(mktemp -d)
 publication_write_in_flight=false
@@ -59,6 +60,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+repo_dir="$work_dir/staging"
+mkdir "$repo_dir"
+cp -R "$source_dir/." "$repo_dir/"
 
 # Writes the .md5, .sha1, .sha256, and .sha512 files of one file, in the format that Gradle uses.
 write_checksums() {
@@ -96,18 +101,12 @@ if [ -z "$staged_files" ]; then
   exit 1
 fi
 
-# Acquire before reading the remote versions, and keep the lock until all version
-# files, merged metadata, checksums, and readback checks are complete.
-if [[ "$check_only" != true ]]; then
-  acquire_publication_lock
-fi
-
 # An RC or a release version never changes after its first upload.
 # Before any upload, the script compares each staged file with the file on the remote repo.
 # An identical file is skipped, so a rerun after a broken upload can continue.
 # A file with other bytes stops the job before any upload.
-skipped=""
-if [[ "$immutable" == "true" ]]; then
+check_remote_files() {
+  skipped=""
   remote_copy="$work_dir/version-file"
   differ=false
   while IFS= read -r file; do
@@ -132,36 +131,7 @@ if [[ "$immutable" == "true" ]]; then
     echo "Error: an RC or a release file must not change. The script did not upload anything to $repo_url."
     exit 1
   fi
-fi
-if [[ "$check_only" == "true" ]]; then
-  echo "Checked $repo_url: no staged file differs from a file that it already has."
-  exit 0
-fi
-
-count=0
-while IFS= read -r file; do
-  if [ -n "$skipped" ] && grep -qxF "${file#"$repo_dir"/}" <<< "$skipped"; then
-    continue
-  fi
-  upload "$file"
-done <<< "$staged_files"
-[ -n "$skipped" ] && echo "Skipped $(printf '%s' "$skipped" | grep -c .) files that $repo_url already has with the same content."
-
-# Readback checks transfer integrity; the shared lock provides serialization.
-if [[ "$immutable" == "true" ]]; then
-  remote_copy="$work_dir/version-file"
-  while IFS= read -r file; do
-    path="${file#"$repo_dir"/}"
-    if ! auth_curl --fail --silent --show-error --location --retry 3 --output "$remote_copy" "$repo_url/$path" \
-        || ! cmp -s "$file" "$remote_copy"; then
-      rm -f "$remote_copy"
-      echo "Error: $path on $repo_url is not the staged file after the upload."
-      exit 1
-    fi
-  done <<< "$staged_files"
-  rm -f "$remote_copy"
-  echo "Checked all $(printf '%s\n' "$staged_files" | grep -c .) files on $repo_url after the upload."
-fi
+}
 
 # The maven-metadata.xml file of an artifact lists all its versions on the remote repo.
 # Gradle reads it for dynamic versions (for example "+" or "latest.release").
@@ -246,30 +216,83 @@ print(" ".join(sorted(expected_versions - listed)))
 PY
 }
 
-# Metadata read/merge/write and its checksum uploads all run under the same lock.
-# The downloaded file stays outside the staged repo.
-remote_metadata="$work_dir/maven-metadata.xml"
-while IFS= read -r artifact_dir; do
-  artifact_path="${artifact_dir#"$repo_dir"/}"
-  metadata="$artifact_dir/maven-metadata.xml"
-  versions=()
-  while IFS= read -r version_dir; do
-    versions+=("$(basename "$version_dir")")
-  done < <(find "$artifact_dir" -mindepth 1 -maxdepth 1 -type d | sort)
-
-  download_metadata "$artifact_path" "$remote_metadata"
-  merge_metadata "$remote_metadata" "$metadata" "$artifact_path" "${versions[@]}"
-  write_checksums "$metadata"
-  for file in "$metadata" "$metadata".md5 "$metadata".sha1 "$metadata".sha256 "$metadata".sha512; do
+upload_repository() {
+  count=0
+  while IFS= read -r file; do
+    if [ -n "$skipped" ] && grep -qxF "${file#"$repo_dir"/}" <<< "$skipped"; then
+      continue
+    fi
     upload "$file"
-  done
+  done <<< "$staged_files"
+  [ -n "$skipped" ] && echo "Skipped $(printf '%s' "$skipped" | grep -c .) files that $repo_url already has with the same content."
 
-  download_metadata "$artifact_path" "$remote_metadata"
-  missing=$(missing_versions "$metadata" "$remote_metadata")
-  if [ -n "$missing" ]; then
-    echo "Error: $artifact_path/maven-metadata.xml on $repo_url misses: $missing"
-    exit 1
-  fi
-done < <(find "$repo_dir" -name '*.pom' -exec dirname {} \; | while IFS= read -r version_dir; do dirname "$version_dir"; done | sort -u)
+  # Readback checks transfer integrity; the shared lock provides serialization.
+  remote_copy="$work_dir/version-file"
+  while IFS= read -r file; do
+    path="${file#"$repo_dir"/}"
+    if ! auth_curl --fail --silent --show-error --location --retry 3 --output "$remote_copy" "$repo_url/$path" \
+        || ! cmp -s "$file" "$remote_copy"; then
+      rm -f "$remote_copy"
+      echo "Error: $path on $repo_url is not the staged file after the upload."
+      exit 1
+    fi
+  done <<< "$staged_files"
+  rm -f "$remote_copy"
+  echo "Checked all $(printf '%s\n' "$staged_files" | grep -c .) files on $repo_url after the upload."
+  # Metadata read/merge/write and its checksum uploads all run under the same lock.
+  # The downloaded file stays outside the staged repo.
+  remote_metadata="$work_dir/maven-metadata.xml"
+  while IFS= read -r artifact_dir; do
+    artifact_path="${artifact_dir#"$repo_dir"/}"
+    metadata="$artifact_dir/maven-metadata.xml"
+    versions=()
+    while IFS= read -r version_dir; do
+      versions+=("$(basename "$version_dir")")
+    done < <(find "$artifact_dir" -mindepth 1 -maxdepth 1 -type d | sort)
 
-echo "Uploaded $count files to $repo_url."
+    download_metadata "$artifact_path" "$remote_metadata"
+    merge_metadata "$remote_metadata" "$metadata" "$artifact_path" "${versions[@]}"
+    write_checksums "$metadata"
+    for file in "$metadata" "$metadata".md5 "$metadata".sha1 "$metadata".sha256 "$metadata".sha512; do
+      upload "$file"
+    done
+
+    download_metadata "$artifact_path" "$remote_metadata"
+    missing=$(missing_versions "$metadata" "$remote_metadata")
+    if [ -n "$missing" ]; then
+      echo "Error: $artifact_path/maven-metadata.xml on $repo_url misses: $missing"
+      exit 1
+    fi
+    for file in "$metadata" "$metadata".md5 "$metadata".sha1 "$metadata".sha256 "$metadata".sha512; do
+      path="${file#"$repo_dir"/}"
+      if ! auth_curl --fail --silent --show-error --location --retry 3 --output "$remote_metadata" "$repo_url/$path" \
+          || ! cmp -s "$file" "$remote_metadata"; then
+        echo "Error: $path failed checksum/readback verification on $repo_url."
+        exit 1
+      fi
+    done
+  done < <(find "$repo_dir" -name '*.pom' -exec dirname {} \; | while IFS= read -r version_dir; do dirname "$version_dir"; done | sort -u)
+  echo "Uploaded $count files to $repo_url."
+}
+
+# The lock spans BOTH preflights, BOTH uploads, and their checksum verification.
+# Check-only is diagnostic and does not reserve either destination.
+if [[ "$check_only" != true ]]; then
+  acquire_publication_lock
+fi
+skipped_by_repository=()
+for index in 0 1; do
+  select_repository "$index"
+  check_remote_files
+  skipped_by_repository[$index]="$skipped"
+done
+if [[ "$check_only" == true ]]; then
+  echo "Checked both repositories: no staged file conflicts."
+  exit 0
+fi
+for index in 0 1; do
+  select_repository "$index"
+  skipped="${skipped_by_repository[$index]}"
+  upload_repository
+done
+echo "Published and verified the same staging snapshot on both repositories."

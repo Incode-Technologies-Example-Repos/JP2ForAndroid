@@ -4,9 +4,29 @@ plugins {
 }
 
 group = 'com.incode.sdk'
-version = '1.1.0-incode.1'
+version = '1.1.0-incode.2'
+
+// Copy the authoritative notices into every standalone AAR and sources JAR.
+// NFC consumers also receive these assets through the decoder dependency.
+def licenseAssets = tasks.register('generateLicenseAssets', Sync) {
+    into layout.buildDirectory.dir('generated/license-assets/incode-jp2')
+    from(rootProject.file('LICENSE')) {
+        rename { 'JP2ForAndroid-LICENSE.txt' }
+    }
+    from(file('src/main/cpp/openjpeg/LICENSE')) {
+        rename { 'OpenJPEG-LICENSE.txt' }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn licenseAssets }
+tasks.withType(Jar).configureEach {
+    if (name == 'sourceReleaseJar') {
+        from(licenseAssets) { into 'META-INF/licenses/incode-jp2' }
+    }
+}
 
 android {
+    sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/license-assets'))
     compileSdk = 36
     namespace = 'com.incode.jp2'
     defaultConfig {
@@ -75,8 +95,13 @@ publishing {
                 url = 'https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid'
                 licenses {
                     license {
-                        name = 'The 2-Clause BSD License'
-                        url = 'https://opensource.org/licenses/BSD-2-Clause'
+                        name = 'JP2ForAndroid - BSD 2-Clause'
+                        url = 'https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid/blob/master/LICENSE'
+                        distribution = 'repo'
+                    }
+                    license {
+                        name = 'OpenJPEG - BSD 2-Clause'
+                        url = 'https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid/blob/master/library/src/main/cpp/openjpeg/LICENSE'
                         distribution = 'repo'
                     }
                 }

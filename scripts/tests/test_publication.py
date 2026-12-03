@@ -92,6 +92,7 @@ class State:
         self.defer_put_path = None
         self.defer_put_response = None
         self.committed = threading.Event()
+        self.corrupt_get_path = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -139,11 +140,13 @@ class Handler(BaseHTTPRequestHandler):
                     state.ref = None
                     return self.reply(204)
             return self.reply(404)
-        if not path.startswith("/maven/"):
+        if not path.startswith(("/maven/", "/packages/")):
             return self.reply(404)
         if self.command == "GET":
             with state.mutex:
                 body = state.files.get(path)
+                if body is not None and path == state.corrupt_get_path:
+                    body = b"corrupt checksum"
                 if body is not None and path == METADATA and state.drop_old_version and state.metadata_written:
                     body = metadata(versions(body) - {"0.9"})
             return self.reply(200, body) if body is not None else self.reply(404)
@@ -231,7 +234,8 @@ class PublicationTest(unittest.TestCase):
 
     def start(self, stage, flag="--immutable"):
         command = ["bash", str(ROOT / "scripts/uploadStagedRepo.sh"), str(stage),
-                   self.base + "/maven", "JP2_TEST_USER", "JP2_TEST_PASSWORD"]
+                   self.base + "/maven", "JP2_TEST_USER", "JP2_TEST_PASSWORD",
+                   self.base + "/packages", "JP2_TEST_USER", "JP2_TEST_PASSWORD"]
         if flag:
             command.append(flag)
         process = subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE,
@@ -270,6 +274,71 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(self.state.files[path], b"already published")
         self.assertEqual(self.puts(), [])
         self.assertIsNone(self.state.ref)
+
+    def test_conflict_on_second_repository_prevents_all_uploads(self):
+        path = ARTIFACT.replace("/maven/", "/packages/") + "/1.0/jp2-android-1.0.aar"
+        self.state.files[path] = b"already published elsewhere"
+        self.finish(self.start(self.stage()), success=False)
+        self.assertEqual(self.puts(), [])
+        self.assertEqual(self.state.files[path], b"already published elsewhere")
+        self.assertIsNone(self.state.ref)
+
+    def test_lock_remains_held_through_second_repository(self):
+        path = ARTIFACT.replace("/maven/", "/packages/") + "/1.0/jp2-android-1.0.aar"
+        self.state.pause_path = path
+        first = self.start(self.stage())
+        self.assertTrue(self.state.paused.wait(90))
+        owner = self.state.ref
+        before = list(self.puts())
+        self.finish(self.start(self.stage(content=b"other build", label="other")), success=False)
+        self.assertEqual(self.puts(), before)
+        self.assertEqual(self.state.ref, owner)
+        self.state.resume.set()
+        self.finish(first)
+        self.assertEqual(self.state.files[path], b"first decoder")
+        self.assertEqual(self.state.files[path.replace("/packages/", "/maven/")], b"first decoder")
+        self.assertIsNone(self.state.ref)
+
+    def test_partial_two_repository_release_rejects_other_bytes_then_resumes(self):
+        stage = self.stage()
+        path = ARTIFACT.replace("/maven/", "/packages/") + "/1.0/jp2-android-1.0.aar"
+        self.state.fail_path = path
+        self.finish(self.start(stage), success=False)
+        self.assertIsNotNone(self.state.ref)
+        self.state.fail_path = None
+        self.state.ref = None  # Operator confirms the rejected PUT finished.
+        before = list(self.puts())
+        self.finish(self.start(self.stage(content=b"other build", label="other")), success=False)
+        self.assertEqual(self.puts(), before)
+        self.assertNotIn(path, self.state.files)
+        self.finish(self.start(stage))
+        self.assertEqual(self.state.files[path], self.state.files[path.replace("/packages/", "/maven/")])
+
+    def test_single_destination_command_is_rejected_without_uploading(self):
+        result = subprocess.run([
+            "bash", str(ROOT / "scripts/uploadStagedRepo.sh"), str(self.stage()),
+            self.base + "/maven", "JP2_TEST_USER", "JP2_TEST_PASSWORD",
+        ], env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.state.requests, [])
+
+    def test_second_repository_checksum_mismatch_fails_publication(self):
+        self.state.corrupt_get_path = METADATA.replace("/maven/", "/packages/") + ".sha256"
+        output = self.finish(self.start(self.stage()), success=False)
+        self.assertIn("checksum/readback verification", output)
+        self.assertIsNone(self.state.ref)
+
+    def test_staging_changes_do_not_change_the_second_repository_bytes(self):
+        stage = self.stage()
+        path = ARTIFACT + "/1.0/jp2-android-1.0.aar"
+        self.state.pause_path = path
+        first = self.start(stage)
+        self.assertTrue(self.state.paused.wait(10))
+        (stage / "com/incode/sdk/jp2-android/1.0/jp2-android-1.0.aar").write_bytes(b"rebuilt during release")
+        self.state.resume.set()
+        self.finish(first)
+        self.assertEqual(self.state.files[path], b"first decoder")
+        self.assertEqual(self.state.files[path.replace("/maven/", "/packages/")], b"first decoder")
 
     def test_check_only_needs_no_lock_and_writes_nothing(self):
         self.state.ref = "e" * 40

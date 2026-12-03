@@ -54,6 +54,7 @@ jobs:
 
       - name: Record artifact checksum and source commit
         run: |
+          python3 scripts/verifyDistribution.py
           sha256sum library/build/outputs/aar/jp2-android-release.aar > build/aar-sha256.txt
           git rev-parse HEAD > build/source-commit.txt
 
