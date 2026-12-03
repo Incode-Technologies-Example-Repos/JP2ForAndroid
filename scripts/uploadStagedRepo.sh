@@ -41,10 +41,18 @@ if [ ! -d "$repo_dir" ]; then
 fi
 
 work_dir=$(mktemp -d)
+publication_write_in_flight=false
 cleanup() {
   local status=$?
   trap - EXIT
-  if ! release_publication_lock; then status=1; fi
+  if [[ "$publication_write_in_flight" == true ]]; then
+    # Losing a response or interrupting curl does not cancel the server's PUT.
+    # Keep the lock until an operator confirms the server has finished all writes.
+    echo "Error: an upload may still be in flight. Keeping the publication lock; see README.md for recovery." >&2
+    status=1
+  elif ! release_publication_lock; then
+    status=1
+  fi
   rm -rf "$work_dir"
   exit "$status"
 }
@@ -64,11 +72,20 @@ write_checksums() {
 upload() {
   local file="$1"
   local path="${file#"$repo_dir"/}"
+  local status
   assert_publication_lock
-  if ! auth_curl --fail --silent --show-error --retry 3 --upload-file "$file" "$repo_url/$path" > /dev/null; then
+  publication_write_in_flight=true
+  # Never retry a PUT automatically: a failed attempt may still commit remotely.
+  if ! status=$(auth_curl --fail --silent --show-error --retry 0 --output /dev/null \
+      --write-out '%{http_code}' --upload-file "$file" "$repo_url/$path"); then
     echo "Error: the upload of $path to $repo_url failed after $count files."
     exit 1
   fi
+  if [[ "$status" != 200 && "$status" != 201 && "$status" != 204 ]]; then
+    echo "Error: HTTP $status does not confirm a completed upload of $path."
+    exit 1
+  fi
+  publication_write_in_flight=false
   count=$((count + 1))
 }
 

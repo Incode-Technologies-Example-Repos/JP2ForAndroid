@@ -86,16 +86,19 @@ bash scripts/uploadStagedRepo.sh build/staging-repo https://maven.pkg.github.com
 Every upload rejects existing version files with different bytes, including when no option is supplied.
 `--immutable` remains supported for existing commands. Downloads after upload verify transfer integrity;
 the shared lock, rather than those downloads, prevents concurrent publishers from overwriting each other.
-If an upload stops partway, rerun it with the same staging directory.
+If an upload stops partway, retain the same staging directory and follow the lock recovery steps below before retrying.
 The scripts use the staged-file publication process from the Incode Android SDK.
 Local publication does not require Bitrise.
 
 ### Recover an interrupted publication
 
-Normal completion, errors, and handled signals release only the current publisher's lock.
-A forced termination or GitHub outage can leave the lock in place. Do not remove a live lock.
-First stop **all** JP2 publishers and confirm no upload is still in flight. Then inspect and remove
-only this publication lock, and retry with the original staged files:
+Normal completion and failures without an uncertain PUT release only the current publisher's lock.
+A failed or interrupted PUT retains the lock because the server can still commit after the client
+has stopped waiting. PUT requests are never automatically retried. Forced termination or a GitHub
+outage can also leave a lock. Do not remove a live lock or assume a disconnected client cancels a write.
+First stop **all** JP2 publishers. For an uncertain PUT, have the repository operator confirm that
+all accepted writes have completed or been cancelled server-side. If this cannot be confirmed, keep
+the lock. Only then inspect and remove this publication lock and retry with the original staged files:
 
 ```sh
 gh api repos/Incode-Technologies-Example-Repos/JP2ForAndroid/git/ref/tags/jp2-publication-lock --jq '.object.sha'
@@ -112,7 +115,7 @@ python3 -m unittest discover -s scripts/tests -v
 
 Use Java 17, as for the AAR build. The Gradle wrapper resolves the Maven comparator if not cached.
 These tests use local mock Maven and GitHub services. They cover concurrent publishers, metadata
-preservation, Maven version ordering, older-version retries, staging paths with spaces, failed uploads, and lock recovery.
+preservation, Maven version ordering, older-version retries, staging paths with spaces, failed uploads, delayed server commits, interrupted PUTs, and lock recovery.
 They do not publish to a real repository.
 
 ## Native tests

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -88,6 +89,9 @@ class State:
         self.drop_old_version = False
         self.metadata_written = False
         self.deny_delete = False
+        self.defer_put_path = None
+        self.defer_put_response = None
+        self.committed = threading.Event()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -144,6 +148,21 @@ class Handler(BaseHTTPRequestHandler):
                     body = metadata(versions(body) - {"0.9"})
             return self.reply(200, body) if body is not None else self.reply(404)
         if self.command == "PUT":
+            if path == state.defer_put_path:
+                # Model a lost response: curl fails while the server still owns
+                # an accepted write that can commit later.
+                if state.defer_put_response:
+                    self.reply(state.defer_put_response)
+                else:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.connection.close()
+                state.paused.set()
+                if state.resume.wait(15):
+                    with state.mutex:
+                        state.files[path] = raw
+                    state.committed.set()
+                return
             if path == state.pause_path:
                 state.paused.set()
                 if not state.resume.wait(15):
@@ -288,14 +307,58 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(versions(self.state.files[METADATA]), {"0.9", "1.0", "2.0"})
         self.assertIsNone(self.state.ref)
 
-    def test_failed_upload_releases_lock_and_can_resume(self):
+    def test_failed_upload_retains_lock_until_manual_recovery_then_can_resume(self):
         stage = self.stage()
         self.state.fail_path = ARTIFACT + "/1.0/jp2-android-1.0.pom"
         self.finish(self.start(stage), success=False)
-        self.assertIsNone(self.state.ref)
+        self.assertIsNotNone(self.state.ref)
+        before = list(self.puts())
+        self.finish(self.start(stage), success=False)
+        self.assertEqual(self.puts(), before)
         self.state.fail_path = None
+        self.state.ref = None  # Operator confirms the failed PUT is finished.
         self.finish(self.start(stage))
         self.assertEqual(versions(self.state.files[METADATA]), {"1.0"})
+
+    def assert_delayed_put_keeps_lock(self, path):
+        self.state.defer_put_path = path
+        stage = self.stage()
+        first = self.start(stage)
+        self.assertTrue(self.state.paused.wait(90))
+        owner = self.state.ref
+        output = self.finish(first, success=False)
+        self.assertIn("Keeping the publication lock", output)
+        self.assertEqual(self.state.ref, owner)
+        self.finish(self.start(self.stage(version="2.0", label="second")), success=False)
+        self.assertEqual(self.puts().count(path), 1)  # No automatic PUT retry.
+        self.state.resume.set()
+        self.assertTrue(self.state.committed.wait(5))
+        self.assertEqual(self.state.ref, owner)
+        self.state.ref = None  # Recover only after the delayed write completes.
+        self.state.defer_put_path = None
+        self.finish(self.start(stage))
+
+    def test_lost_version_put_response_blocks_publishers_until_server_finishes(self):
+        self.assert_delayed_put_keeps_lock(ARTIFACT + "/1.0/jp2-android-1.0.aar")
+
+    def test_lost_metadata_put_response_blocks_publishers_until_server_finishes(self):
+        self.assert_delayed_put_keeps_lock(METADATA)
+
+    def test_accepted_but_pending_put_retains_lock(self):
+        self.state.defer_put_response = 202
+        self.assert_delayed_put_keeps_lock(ARTIFACT + "/1.0/jp2-android-1.0.aar")
+
+    def test_terminated_put_retains_lock_until_server_finishes(self):
+        path = ARTIFACT + "/1.0/jp2-android-1.0.aar"
+        self.state.pause_path = path
+        first = self.start(self.stage())
+        self.assertTrue(self.state.paused.wait(10))
+        owner = self.state.ref
+        os.killpg(first.pid, signal.SIGTERM)
+        self.finish(first, success=False)
+        self.assertEqual(self.state.ref, owner)
+        self.finish(self.start(self.stage(label="second")), success=False)
+        self.assertEqual(self.puts(), [path])
 
     def test_older_retry_keeps_latest_and_release_at_newer_version(self):
         old_stage = self.stage()
