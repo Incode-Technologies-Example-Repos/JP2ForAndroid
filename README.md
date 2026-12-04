@@ -148,16 +148,6 @@ Run the coexistence test in separate processes for each library load order:
 To test the release AAR as a Maven dependency, first create the local Maven repository with the publication command above.
 Then add `-PcodecFromStaging=true` to either test app command.
 
-Local verification on 2026-10-23 passed all 26 upstream codec tests and both coexistence tests on ARM64 emulators:
-
-- Android 14 with 4 KB pages.
-- Android 15 with 16 KB pages.
-
-The staged release AAR passed both decoder loading orders on both emulators.
-ELF alignment passed for all four ABIs, and the test app APK passed `zipalign -c -P 16 4`.
-SDK integration tests passed with synthetic JP2, raw J2K, and JPEG portraits on a 16 KB emulator.
-API 23 runtime tests and protected SDK release tests remain pending.
-
 ## Set up
 Add dependency to your `build.gradle`:
 ```groovy
