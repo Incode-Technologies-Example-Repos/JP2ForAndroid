@@ -17,3 +17,4 @@ testapp/.externalNativeBuild
 *.iml
 
 .artifacts/
+__pycache__/

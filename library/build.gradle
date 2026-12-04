@@ -1,16 +1,41 @@
 plugins {
-    id "com.vanniktech.maven.publish" version "0.37.0" apply(true)
+    id 'com.android.library'
+    id 'maven-publish'
 }
-apply plugin: 'com.android.library'
+
+group = 'com.incode.sdk'
+version = '1.1.0-incode.2'
+
+// Copy the authoritative notices into every standalone AAR and sources JAR.
+// NFC consumers also receive these assets through the decoder dependency.
+def licenseAssets = tasks.register('generateLicenseAssets', Sync) {
+    into layout.buildDirectory.dir('generated/license-assets/incode-jp2')
+    from(rootProject.file('LICENSE')) {
+        rename { 'JP2ForAndroid-LICENSE.txt' }
+    }
+    from(file('src/main/cpp/openjpeg/LICENSE')) {
+        rename { 'OpenJPEG-LICENSE.txt' }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn licenseAssets }
+tasks.withType(Jar).configureEach {
+    if (name == 'sourceReleaseJar') {
+        from(licenseAssets) { into 'META-INF/licenses/incode-jp2' }
+    }
+}
 
 android {
-    compileSdk = 37
-    namespace = 'com.gemalto.jp2'
+    sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/license-assets'))
+    compileSdk = 36
+    namespace = 'com.incode.jp2'
     defaultConfig {
         minSdk 16
-        targetSdk 37
-        versionName "1.1.0"
-        versionCode 6
+        targetSdk 33
+        consumerProguardFiles 'consumer-rules.pro'
+        aarMetadata {
+            minCompileSdk = 36
+        }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {
@@ -26,13 +51,22 @@ android {
     externalNativeBuild {
         cmake {
             path "CMakeLists.txt"
+            version '3.22.1'
         }
     }
     buildFeatures {
         buildConfig = true
     }
     ndkVersion = '23.2.8568313'
-    enableKotlin = false
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    publishing {
+        singleVariant('release') {
+            withSourcesJar()
+        }
+    }
 }
 
 dependencies {
@@ -45,32 +79,54 @@ dependencies {
 /*************************************************************/
 /******************* PUBLISHING STUFF ************************/
 /*************************************************************/
-mavenPublishing {
-    publishToMavenCentral()
-    signAllPublications()
-    coordinates("io.github.michaldvorak-gemalto", "jp2-android", "${android.defaultConfig.versionName}")
-
-    pom {
-        name = "JP2ForAndroid"
-        description = "A JPEG-2000 image encoder/decoder for Android"
-        inceptionYear = "2019"
-        url = "https://github.com/ThalesGroup/JP2ForAndroid"
-        licenses {
-            license {
-                name = "The 2-Clause BSD License"
-                url = "https://opensource.org/licenses/BSD-2-Clause"
-                distribution = "repo"
+publishing {
+    publications {
+        release(MavenPublication) {
+            groupId = project.group
+            artifactId = 'jp2-android'
+            version = project.version
+            afterEvaluate {
+                from components.release
+            }
+            pom {
+                name = 'Incode JP2ForAndroid'
+                description = 'Incode fork of Thales JP2ForAndroid 1.1.0 with OpenJPEG 2.5.4'
+                inceptionYear = '2019'
+                url = 'https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid'
+                licenses {
+                    license {
+                        name = 'JP2ForAndroid - BSD 2-Clause'
+                        url = 'https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid/blob/master/LICENSE'
+                        distribution = 'repo'
+                    }
+                    license {
+                        name = 'OpenJPEG - BSD 2-Clause'
+                        url = 'https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid/blob/master/library/src/main/cpp/openjpeg/LICENSE'
+                        distribution = 'repo'
+                    }
+                }
+                developers {
+                    developer {
+                        name = 'Michal Dvorak'
+                        url = 'https://github.com/michaldvorak-gemalto'
+                    }
+                    developer {
+                        name = 'Incode Android SDK Team'
+                        organization = 'Incode'
+                        organizationUrl = 'https://incode.com'
+                    }
+                }
+                scm {
+                    url = 'https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid'
+                    connection = 'scm:git:https://github.com/Incode-Technologies-Example-Repos/JP2ForAndroid.git'
+                }
             }
         }
-        developers {
-            developer {
-                name = "Michal Dvorak"
-                url = "https://github.com/michaldvorak-gemalto"
-            }
-        }
-        scm {
-            url = "https://github.com/ThalesGroup/JP2ForAndroid"
-            connection = "scm:git:https://github.com/ThalesGroup/JP2ForAndroid.git"
+    }
+    repositories {
+        maven {
+            name = 'staging'
+            url = rootProject.layout.buildDirectory.dir('staging-repo')
         }
     }
 }
